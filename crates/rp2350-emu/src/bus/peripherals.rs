@@ -125,6 +125,9 @@ impl Bus {
             if self.is_held_in_reset_bit(super::RESET_HSTX) {
                 self.hstx.reset();
             }
+            if self.is_held_in_reset_bit(super::RESET_USBCTRL) {
+                self.usbctrl.reset();
+            }
         }
     }
 

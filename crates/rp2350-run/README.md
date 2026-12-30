@@ -3,7 +3,7 @@
 Runs a firmware image on the emulated RP2350: from the boot ROM on, both
 cores, with UART0 on the console. The emulator is `rp2350-emu`; this is what
 stands around the chip: memory, a card, a monitor, a listener, a keyboard, a
-mouse and a pad, and a script that uses them.
+mouse, a pad and what is in the USB port, and a script that uses them.
 
 ```bash
 cargo run --release -p rp2350-run -- firmware.uf2 FLASH=4 PSRAM=8 SD=card
@@ -29,6 +29,8 @@ What a board has outside the chip is off if its key is not given, or 0:
 | `KEYBOARD=1` | a PS/2 keyboard, CLK on GPIO 2, DAT on 3 |
 | `MOUSE=1` | a PS/2 mouse with a wheel, CLK on GPIO 0, DAT on 1. A console on UART0 has the same pins |
 | `PAD=1` | an NES pad: CLK on GPIO 20, LATCH 21, DATA 26 |
+| `USB=KEYBOARD` | what is in the USB port at the start: `KEYBOARD`, `MOUSE`, `STICK` or `COMPUTER`. A script can change it |
+| `STICK=PATH` | what the USB stick holds: an image or a folder, as with `SD` |
 
 The pins are those of the Murmulator 2.0. With `SCREEN` and `SOUND` its
 detection by the pins works too: GPIO 12 and 13 are held low with `VGA`,
@@ -99,6 +101,10 @@ One command a line, one after the other; `#` begins a line that is skipped.
 | `wheel N` | the wheel turns, towards the user if `N` is above 0 |
 | `click`, `click right`, `click middle` | a button down and up |
 | `hold`, `drop` | the button down, the button up; `right` and `middle` as with `click` |
+| `plug WHAT`, `unplug` | `keyboard`, `mouse`, `stick` or `computer` goes into the USB port, or what is there goes |
+| `disk read BLOCK COUNT FILE` | the computer in the USB port reads blocks of 512 bytes from the board's disk into a file |
+| `disk write BLOCK FILE` | it writes a file there |
+| `disk eject` | it ejects the disk |
 | `pad A+Right` | what is held on the pad from now on: `A`, `B`, `Select`, `Start`, `Up`, `Down`, `Left`, `Right`; `pad` alone releases all |
 | `picture FILE` | the screen as it is, as a PNG |
 
@@ -106,6 +112,10 @@ A command for something whose key is not given is an error at the start. The
 next command waits until the device has sent all of the last. The firmware may
 still add moves up that come one after the other: put a `wait` after
 `mouse -999 -999`, which is to bring the pointer to the corner.
+
+Keys go to the keyboard in the USB port, if there is one, and else to the PS/2
+one; so do the mouse's moves. What is typed before the firmware has set a USB
+keyboard up is lost.
 
 ## How the screen and the sound are taken
 
@@ -120,8 +130,29 @@ The recording has the samples as they come to the pins. With `I2S` they are
 the ones the firmware has sent, bit by bit; with `PWM` the levels of the two
 channels, in 16 bits.
 
+## The USB port
+
+The bus is modelled packet by packet, for both roles of the controller. A
+keyboard and a mouse are low-speed devices, the stick is a full-speed one, and
+all have the product id 1209:0001. The computer enumerates what it finds. A
+serial port (CDC) becomes its terminal: what the firmware says there is on the
+standard output, and `UNTIL`, `until`, `INPUT` and `console` are for it, too. A
+disk (MSC) it reads, writes and ejects as the script says. Its own words are in
+brackets, for `until`:
+
+| The computer | |
+|---|---|
+| `[computer: 2e8a:0009 Pico]` | has found a device: its ids and its name |
+| `[computer: a serial port]` | has opened it |
+| `[computer: a disk of 534528 blocks]` | there is a medium in the disk |
+| `[computer: the disk is empty]` | it has gone |
+| `[computer: 8 blocks read]`, `8 blocks written`, `ejected` | a `disk` command is done |
+| `[computer: the device is gone]` | the firmware has left the bus |
+| `[computer: WRONG: ...]` | the device has not answered as it should |
+
 ## Not there
 
-USB; the UART's receive interrupts; a restart by the watchdog; images for the
-SRAM; HSTX in coupled mode; the time that HSTX's expander takes to get a word
-from its FIFO.
+USB hubs, isochronous transfers, remote wake-up, errors on the wire; the
+UART's receive interrupts; a restart by the watchdog; images for the SRAM;
+HSTX in coupled mode; the time that HSTX's expander takes to get a word from
+its FIFO.

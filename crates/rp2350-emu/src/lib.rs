@@ -153,6 +153,7 @@ pub use self::core_riscv::Hazard3;
 pub use self::memory::Memory;
 pub use self::peripherals::hstx::{HstxSent, HstxWiring};
 pub use self::peripherals::sdcard::{BlockStore as SdBlockStore, SdCard, SdPins};
+pub use self::peripherals::usb::{UsbDevice, UsbHost, UsbPacket, UsbPlug, UsbReply};
 pub use self::sio::Sio;
 
 pub use picoem_common::Pacer;
@@ -522,6 +523,7 @@ impl Emulator {
         // yields a unique sequence post-reset.
         self.bus.sha256.reset();
         self.bus.hstx.reset();
+        self.bus.usbctrl.reset();
         // GLITCH_DETECTOR quiesces on warm reset (pico-sdk
         // `glitch_detector.h`): ARM returns to `ARM_RESET = 0x5bad` and
         // other registers return to 0. Re-seeds the backing HashMap via
@@ -701,6 +703,12 @@ impl Emulator {
     /// A host at UART `n`'s TX pin, from now on.
     pub fn uart_listen(&mut self, n: usize) {
         self.bus.uart[n].listen();
+    }
+
+    /// Puts `plug` into the USB port, or empties it. Not modelled by the
+    /// threaded runtime: there nothing happens on the bus.
+    pub fn plug_usb(&mut self, plug: Option<UsbPlug>) {
+        self.bus.usbctrl.plug(plug);
     }
 
     /// What UART `n` has sent since the last call.

@@ -16,6 +16,10 @@ public release simply ships those current versions.
 
 ### Added
 
+- **`rp2350-emu` USB controller** (`Emulator::plug_usb`, `UsbDevice`, `UsbHost`):
+  both roles, packet by packet; not in the threaded runtime. `rp2350-run` has a
+  keyboard, a mouse, a stick or a computer at it with `USB=` and `STICK=`, and
+  the script commands `plug`, `unplug` and `disk`.
 - **`rp2350-emu` SD card at a PIO block's pins** (`Emulator::attach_sd_pins`,
   `SdPins`): SPI mode 0 by the edges of SCK, stepped along with the block that
   drives it. `rp2350-run` has it as `SD_BUS=PIO`, and the wait states of the

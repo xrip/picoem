@@ -309,6 +309,19 @@ const SIGNS: [(char, char, u16); 48] = [
     (' ', ' ', 0x29),
 ];
 
+/// The keyboard page of the HID usage tables: the scan code of each usage from
+/// 4 on, then from 0xE0 on.
+const USAGES: [u16; 98] = [
+    0x1C, 0x32, 0x21, 0x23, 0x24, 0x2B, 0x34, 0x33, 0x43, 0x3B, 0x42, 0x4B, 0x3A, 0x31, 0x44, 0x4D,
+    0x15, 0x2D, 0x1B, 0x2C, 0x3C, 0x2A, 0x1D, 0x22, 0x35, 0x1A, 0x16, 0x1E, 0x26, 0x25, 0x2E, 0x36,
+    0x3D, 0x3E, 0x46, 0x45, 0x5A, 0x76, 0x66, 0x0D, 0x29, 0x4E, 0x55, 0x54, 0x5B, 0x5D, 0, 0x4C,
+    0x52, 0x0E, 0x41, 0x49, 0x4A, 0x58, 0x05, 0x06, 0x04, 0x0C, 0x03, 0x0B, 0x83, 0x0A, 0x01, 0x09,
+    0x78, 0x07, 0, 0x7E, 0, 0xE070, 0xE06C, 0xE07D, 0xE071, 0xE069, 0xE07A, 0xE074, 0xE06B, 0xE072,
+    0xE075, 0x77, 0xE04A, 0x7C, 0x7B, 0x79, 0xE05A, 0x69, 0x72, 0x7A, 0x6B, 0x73, 0x74, 0x6C, 0x75,
+    0x7D, 0x70, 0x71, 0x61, 0xE02F,
+];
+const MODIFIERS: [u16; 8] = [0x14, 0x12, 0x11, 0xE01F, 0xE014, 0x59, 0xE011, 0xE027];
+
 impl Key {
     /// `F11`, `Win`, `a`, `7`; upper and lower case are the same.
     pub fn named(name: &str) -> Option<Key> {
@@ -323,6 +336,17 @@ impl Key {
             .iter()
             .find(|(n, _)| n.eq_ignore_ascii_case(name))
             .map(|&(_, code)| Key(code))
+    }
+
+    /// What a USB keyboard calls it: its usage on the keyboard page.
+    pub fn usage(self) -> u8 {
+        let find = |of: &[u16], first: u8| {
+            let at = of.iter().position(|&code| code == self.0);
+            at.map(|i| first + i as u8)
+        };
+        find(&USAGES, 4)
+            .or_else(|| find(&MODIFIERS, 0xE0))
+            .unwrap_or(0)
     }
 
     /// The key for `c` with the US layout, and whether Shift belongs to it.
@@ -738,6 +762,35 @@ mod tests {
                 answer.extend(self.listen(device, 6_000));
             }
             answer
+        }
+    }
+
+    #[test]
+    fn usages() {
+        for (name, usage) in [
+            ("a", 4),
+            ("z", 0x1D),
+            ("1", 0x1E),
+            ("0", 0x27),
+            ("Enter", 0x28),
+            ("/", 0x38),
+            ("F1", 0x3A),
+            ("F12", 0x45),
+            ("Right", 0x4F),
+            ("Up", 0x52),
+            ("NumEnter", 0x58),
+            ("Num0", 0x62),
+            ("Menu", 0x65),
+            ("Ctrl", 0xE0),
+            ("RWin", 0xE7),
+        ] {
+            assert_eq!(Key::named(name).unwrap().usage(), usage, "{name}");
+        }
+        for (name, code) in NAMED {
+            assert_ne!(Key(code).usage(), 0, "{name}");
+        }
+        for (sign, _, code) in SIGNS {
+            assert_ne!(Key(code).usage(), 0, "{sign}");
         }
     }
 

@@ -8,6 +8,7 @@ mod keys;
 mod outside;
 mod png;
 mod script;
+mod usb;
 
 use std::io::Write;
 use std::process::ExitCode;
@@ -154,7 +155,14 @@ fn run_console(
     let mut remaining = keys.ms as f64 * f64::from(hz) / 1000.0;
     let mut now_ns = 0;
     loop {
-        let heard = emu.uart_take_heard(0);
+        let mut heard = emu.uart_take_heard(0);
+        if let Some(mut desk) = outside.usb.desk() {
+            heard.append(&mut desk.heard);
+            // Its terminal is the console as soon as it has one
+            if desk.serial {
+                desk.typed.extend(input.drain(..));
+            }
+        }
         if !heard.is_empty() {
             out.write_all(&heard)
                 .and_then(|_| out.flush())
@@ -235,7 +243,7 @@ fn run(keys: &Keys) -> Result<bool, String> {
         None => None,
     };
     let mut emu = board(keys)?;
-    let mut outside = Outside::new(keys, &mut emu);
+    let mut outside = Outside::new(keys, &mut emu)?;
     let started = std::time::Instant::now();
     let (mut good, elapsed_ms) = run_console(
         &mut emu,
@@ -310,7 +318,7 @@ mod tests {
             core.set_reg(1, 12 << 16);
             core.wake();
         }
-        let mut outside = Outside::new(&keys, &mut emu);
+        let mut outside = Outside::new(&keys, &mut emu).unwrap();
         let (found, ms) =
             run_console(&mut emu, &keys, &mut outside, None, &mut std::io::sink()).unwrap();
         assert!(found);

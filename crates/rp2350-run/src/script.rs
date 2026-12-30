@@ -5,8 +5,9 @@ use picoem_devices::nes_pad;
 use picoem_devices::ps2::{Key, LEFT, MIDDLE, RIGHT};
 use rp2350_emu::Emulator;
 
-use crate::keys::{Keys, text};
+use crate::keys::{Keys, USB, Usb, one_of, text};
 use crate::outside::Outside;
+use crate::usb::Job;
 
 /// How long a key or a button is down, and then up, in ms.
 const TAP: u64 = 50;
@@ -25,6 +26,8 @@ enum Step {
     ButtonDown(u8),
     ButtonUp(u8),
     Pad(u8),
+    Plug(Option<Usb>),
+    Disk(Job),
     Picture(String),
 }
 
@@ -91,8 +94,23 @@ fn typing(text: &[u8]) -> Result<Vec<Step>, String> {
     Ok(steps)
 }
 
-/// The steps of a line. The device they are for has to be there.
-fn line(line: &str, keys: &Keys) -> Result<Vec<Step>, String> {
+/// `read BLOCK COUNT FILE`, `write BLOCK FILE`, `eject`
+fn disk(rest: &str) -> Result<Job, String> {
+    let words: Vec<_> = rest.splitn(4, ' ').collect();
+    match words[..] {
+        ["read", first, count, file] => Ok(Job::Read(number(first)?, number(count)?, file.into())),
+        ["write", first, ..] => {
+            let file = rest.splitn(3, ' ').nth(2).ok_or("disk write BLOCK FILE")?;
+            Ok(Job::Write(number(first)?, file.into()))
+        }
+        ["eject"] => Ok(Job::Eject),
+        _ => Err("disk read BLOCK COUNT FILE, write BLOCK FILE or eject".into()),
+    }
+}
+
+/// The steps of a line. The device they are for has to be there; `plugged`
+/// is what the script has put into the USB port last.
+fn line(line: &str, keys: &Keys, plugged: Option<Usb>) -> Result<Vec<Step>, String> {
     let (command, rest) = line.split_once(' ').unwrap_or((line, ""));
     let rest = rest.trim();
     let steps = match command {
@@ -129,14 +147,23 @@ fn line(line: &str, keys: &Keys) -> Result<Vec<Step>, String> {
         "hold" => vec![Step::ButtonDown(button(rest)?)],
         "drop" => vec![Step::ButtonUp(button(rest)?)],
         "pad" => vec![Step::Pad(pad(rest)?)],
+        "plug" => {
+            let what = one_of("plug", rest, &USB)?.ok_or("plug WHAT")?;
+            vec![Step::Plug(Some(what))]
+        }
+        "unplug" => vec![Step::Plug(None)],
+        "disk" => vec![Step::Disk(disk(rest)?)],
         "picture" if !rest.is_empty() => vec![Step::Picture(rest.into())],
         _ => return Err(format!("{command}: no such command")),
     };
+    let usb = |what| keys.usb == Some(what) || plugged == Some(what);
     let (key, there) = match steps[0] {
-        Step::Wait(_) | Step::Until(_) | Step::Console(_) => return Ok(steps),
-        Step::Down(_) | Step::Up(_) => ("KEYBOARD=1", keys.keyboard),
+        Step::Wait(_) | Step::Until(_) | Step::Console(_) | Step::Disk(_) => return Ok(steps),
+        Step::Plug(Some(Usb::Stick)) => ("STICK=", keys.stick.is_some()),
+        Step::Plug(_) => return Ok(steps),
+        Step::Down(_) | Step::Up(_) => ("KEYBOARD=1", keys.keyboard || usb(Usb::Keyboard)),
         Step::Move(..) | Step::Wheel(_) | Step::ButtonDown(_) | Step::ButtonUp(_) => {
-            ("MOUSE=1", keys.mouse)
+            ("MOUSE=1", keys.mouse || usb(Usb::Mouse))
         }
         Step::Pad(_) => ("PAD=1", keys.pad),
         Step::Picture(_) => ("SCREEN=", keys.screen.is_some()),
@@ -151,11 +178,16 @@ impl Script {
     /// `name` is the file's, for messages.
     pub fn parse(name: &str, script: &str, keys: &Keys) -> Result<Self, String> {
         let mut steps = Vec::new();
+        let mut plugged = None;
         for (i, text) in script.lines().map(str::trim).enumerate() {
             if text.is_empty() || text.starts_with('#') {
                 continue;
             }
-            let of_line = line(text, keys).map_err(|e| format!("{name}:{}: {e}", i + 1))?;
+            let of_line =
+                line(text, keys, plugged).map_err(|e| format!("{name}:{}: {e}", i + 1))?;
+            if let Step::Plug(what) = of_line[0] {
+                plugged = what;
+            }
             steps.extend(of_line.into_iter().map(|s| (i + 1, s)));
         }
         Ok(Self {
@@ -220,12 +252,36 @@ impl Script {
                     }
                 }
                 Step::Console(text) => typed.extend(text),
-                Step::Down(key) => keyboard.into_iter().for_each(|k| k.press(*key)),
-                Step::Up(key) => keyboard.into_iter().for_each(|k| k.release(*key)),
-                Step::Move(x, y) => mouse.into_iter().for_each(|m| m.move_by(*x, *y)),
-                Step::Wheel(n) => mouse.into_iter().for_each(|m| m.turn(*n)),
-                Step::ButtonDown(b) => mouse.into_iter().for_each(|m| m.press(*b)),
-                Step::ButtonUp(b) => mouse.into_iter().for_each(|m| m.release(*b)),
+                // The keyboard or the mouse in the USB port, else the other
+                Step::Down(key) => match outside.usb.hands(false) {
+                    Some(mut hands) => hands.key(*key, true),
+                    None => keyboard.into_iter().for_each(|k| k.press(*key)),
+                },
+                Step::Up(key) => match outside.usb.hands(false) {
+                    Some(mut hands) => hands.key(*key, false),
+                    None => keyboard.into_iter().for_each(|k| k.release(*key)),
+                },
+                Step::Move(x, y) => match outside.usb.hands(true) {
+                    Some(mut hands) => hands.move_by(*x, *y, 0),
+                    None => mouse.into_iter().for_each(|m| m.move_by(*x, *y)),
+                },
+                Step::Wheel(n) => match outside.usb.hands(true) {
+                    Some(mut hands) => hands.move_by(0, 0, -*n),
+                    None => mouse.into_iter().for_each(|m| m.turn(*n)),
+                },
+                Step::ButtonDown(b) => match outside.usb.hands(true) {
+                    Some(mut hands) => hands.button(*b, true),
+                    None => mouse.into_iter().for_each(|m| m.press(*b)),
+                },
+                Step::ButtonUp(b) => match outside.usb.hands(true) {
+                    Some(mut hands) => hands.button(*b, false),
+                    None => mouse.into_iter().for_each(|m| m.release(*b)),
+                },
+                Step::Plug(what) => outside.usb.plug(*what, emu)?,
+                Step::Disk(job) => match outside.usb.desk() {
+                    Some(mut desk) => desk.order(job.clone())?,
+                    None => return Err("disk without a computer in the USB port".into()),
+                },
                 Step::Pad(held) => outside.pad.iter_mut().for_each(|p| p.set(*held)),
                 Step::Picture(path) => {
                     outside.collect(emu);
@@ -274,6 +330,14 @@ mod tests {
         assert_eq!(steps("pad A+right").unwrap(), [(1, Step::Pad(0x81))]);
         assert_eq!(steps("pad").unwrap(), [(1, Step::Pad(0))]);
         assert_eq!(
+            steps("plug computer").unwrap(),
+            [(1, Step::Plug(Some(Usb::Computer)))]
+        );
+        assert_eq!(
+            steps("disk write 5 a b").unwrap(),
+            [(1, Step::Disk(Job::Write(5, "a b".into())))]
+        );
+        assert_eq!(
             steps("console ls\\r").unwrap(),
             [(1, Step::Console(b"ls\r".into()))]
         );
@@ -284,7 +348,7 @@ mod tests {
         let keys = keys(&[]);
         let mut script = Script::parse("s", "wait 1\nuntil hello\nuntil hello", &keys).unwrap();
         let mut emu = Emulator::new(Default::default());
-        let mut outside = Outside::new(&keys, &mut emu);
+        let mut outside = Outside::new(&keys, &mut emu).unwrap();
         let mut input = Vec::new();
         script
             .go(0, &mut emu, &mut outside, b"noise hel", &mut input)
@@ -310,6 +374,9 @@ mod tests {
             "mouse 5",
             "pad C",
             "picture",
+            "plug",
+            "plug stick",
+            "disk read 5",
         ] {
             let e = steps(&format!("wait 1\n{bad}")).unwrap_err();
             assert!(e.starts_with("s:2: "), "{e}");

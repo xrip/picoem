@@ -1252,6 +1252,9 @@ impl Bus {
         {
             self.hstx.tick(sys_clks, self.clock_tree.sys_clk_hz, hz);
         }
+        if !self.is_held_in_reset_bit(RESET_USBCTRL) {
+            self.usbctrl.tick(sys_clks, &self.clock_tree, &mut ext_irqs);
+        }
         // POWMAN — AON timer; advance COUNT and pend TIMER IRQ on match.
         // HLD "2026.04.17 - HLD - RP2350 Coverage Gap Fill V11.md" §3.2.
         if !self.is_held_in_reset_bit(RESET_POWMAN) {
