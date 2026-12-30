@@ -101,7 +101,7 @@ One command a line, one after the other; `#` begins a line that is skipped.
 | `wheel N` | the wheel turns, towards the user if `N` is above 0 |
 | `click`, `click right`, `click middle` | a button down and up |
 | `hold`, `drop` | the button down, the button up; `right` and `middle` as with `click` |
-| `plug WHAT`, `unplug` | `keyboard`, `mouse`, `stick` or `computer` goes into the USB port, or what is there goes |
+| `plug WHAT`, `unplug` | `keyboard`, `mouse`, `stick` or `computer` goes into the USB port, or what is there goes. The firmware sees one device go before the next one comes, 150 ms later |
 | `disk read BLOCK COUNT FILE` | the computer in the USB port reads blocks of 512 bytes from the board's disk into a file |
 | `disk write BLOCK FILE` | it writes a file there |
 | `disk eject` | it ejects the disk |

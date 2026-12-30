@@ -24,7 +24,9 @@
 //!
 //! Electrical things, bus errors, isochronous transfers, remote wake-up, a
 //! low-speed device behind a hub, and the PHY's direct registers, which hold
-//! what is written. Packets take the time they have on a full-speed bus.
+//! what is written. A double-buffered endpoint of the device role goes on with
+//! its other buffer after a short packet. Packets take the time they have on a
+//! full-speed bus.
 
 use picoem_common::clocks::ClockTree;
 
@@ -79,12 +81,12 @@ const STOP_TRANS: u32 = 1 << 4;
 const SOF_EN: u32 = 1 << 9;
 const KEEP_ALIVE_EN: u32 = 1 << 10;
 const PULLUP_EN: u32 = 1 << 16;
-const EP0_INT_1BUF: u32 = 1 << 29;
 
 // SIE_STATUS
 const SUSPENDED: u32 = 1 << 4;
 const SPEED: u32 = 3 << 8;
 const RESUME: u32 = 1 << 11;
+const RX_SHORT_PACKET: u32 = 1 << 12;
 const CONNECTED: u32 = 1 << 16;
 const SETUP_REC: u32 = 1 << 17;
 const TRANS_COMPLETE: u32 = 1 << 18;
@@ -99,10 +101,12 @@ const DATA_SEQ_ERROR: u32 = 1 << 31;
 const STOP_EPX_ON_NAK: u32 = 1 << 26;
 const EPX_STOPPED_ON_NAK: u32 = 1 << 27;
 
-// An endpoint's control word in the DPRAM
+// An endpoint's control word in the DPRAM; for endpoint 0 of the device role
+// SIE_CTRL has the last three, at the same bits
 const EP_ENABLE: u32 = 1 << 31;
 const EP_DOUBLE: u32 = 1 << 30;
 const EP_INT_PER_BUFFER: u32 = 1 << 29;
+const EP_INT_PER_PAIR: u32 = 1 << 28;
 
 // A buffer's control halfword there
 const FULL: u16 = 1 << 15;
@@ -119,6 +123,9 @@ const FRAME: f64 = 1000.0;
 const IDLE: f64 = 3000.0;
 /// The pause before a packet that got a NAK is tried again.
 const RETRY: f64 = 20.0;
+/// From one device's going until the host role sees another: the controller
+/// waits for 100 ms and resets the bus for 50 ms.
+const SWAP: f64 = 150_000.0;
 
 /// The time of a transaction with `bytes` of data on a full-speed bus: with
 /// the token, the handshake, the gaps and some bit stuffing.
@@ -198,6 +205,9 @@ enum Role {
 enum End {
     /// The buffer is done; it was the last one.
     Done(bool),
+    /// The buffer is done, and the device has given less than would fit: the
+    /// transfer goes no further, though this was not to be the last one.
+    Short,
     /// There is no buffer yet.
     NotReady,
     Nak,
@@ -246,6 +256,8 @@ pub struct UsbCtrl {
     speed: u32,
     /// SPEED has changed: HOST_CONN_DIS.
     speed_changed: bool,
+    /// Until then the host role finds the port empty.
+    empty_until: f64,
     /// A frame has begun: HOST_SOF, DEV_SOF.
     frame_begun: bool,
     frame: u32,
@@ -293,6 +305,7 @@ impl UsbCtrl {
             role: Role::Off,
             speed: 0,
             speed_changed: false,
+            empty_until: 0.0,
             frame_begun: false,
             frame: 0,
             bus_up: false,
@@ -320,10 +333,13 @@ impl UsbCtrl {
         self.frame_at = old.frame_at;
     }
 
-    /// Puts `plug` into the port, or empties it.
+    /// Puts `plug` into the port, or empties it. What was there goes first, and
+    /// the host role sees that before it sees a new device.
     pub fn plug(&mut self, plug: Option<UsbPlug>) {
         self.leave();
         self.live = true;
+        self.plug = None;
+        self.look_at_line();
         self.plug = plug;
         self.bus_up = false;
         self.heard_at = self.now;
@@ -364,7 +380,7 @@ impl UsbCtrl {
             self.packet_at = self.now;
         }
         let speed = match &mut self.plug {
-            Some(UsbPlug::Device(device)) if role == Role::Host => {
+            Some(UsbPlug::Device(device)) if role == Role::Host && self.now >= self.empty_until => {
                 if self.speed == 0 {
                     device.reset();
                 }
@@ -372,6 +388,9 @@ impl UsbCtrl {
             }
             _ => 0,
         };
+        if speed == 0 && self.speed != 0 {
+            self.empty_until = self.now + SWAP;
+        }
         self.speed_changed |= speed != self.speed;
         self.speed = speed;
     }
@@ -412,13 +431,18 @@ impl UsbCtrl {
         (buffers + 2 * of_it, which, data & 0xFFF)
     }
 
-    /// A buffer has been sent or filled.
-    fn finish(&mut self, at: usize, value: u16, which: u8, control: u32, bit: usize) {
+    /// A buffer has been sent or filled; `over`: the transfer ends with it.
+    fn finish(&mut self, at: usize, value: u16, which: u8, control: u32, bit: usize, over: bool) {
         self.set_half(at, value);
-        if control & EP_INT_PER_BUFFER != 0 {
+        let double = control & EP_DOUBLE != 0;
+        // With an interrupt per two buffers the second one raises it. The
+        // datasheet does not say what a transfer does that ends with the first
+        // one; TinyUSB's host has no other sign of its end
+        let of_pair = double && control & EP_INT_PER_PAIR != 0 && (which != 0 || over);
+        if control & EP_INT_PER_BUFFER != 0 || of_pair {
             self.done[bit].push(which);
         }
-        if control & EP_DOUBLE != 0 {
+        if double {
             self.selected[bit] = which ^ 1;
         }
     }
@@ -449,24 +473,34 @@ impl UsbCtrl {
         } else {
             device.input(address, endpoint)
         };
-        let (value, last) = match reply {
-            UsbReply::Ack if out => (buffer & !(AVAILABLE | FULL), buffer & LAST != 0),
+        let last = buffer & LAST != 0;
+        let (value, end) = match reply {
+            UsbReply::Ack if out => (buffer & !(AVAILABLE | FULL), End::Done(last)),
             UsbReply::Data(data1, _) if data1 != (buffer & DATA1 != 0) => return End::WrongData,
             UsbReply::Data(_, got) => {
                 device.taken(endpoint);
                 let got = &got[..got.len().min(len)];
                 self.dpram[data..data + got.len()].copy_from_slice(got);
+                let short = got.len() < len;
+                if short {
+                    self.sie_status |= RX_SHORT_PACKET;
+                }
                 (
                     buffer & (LAST | DATA1) | FULL | got.len() as u16,
-                    buffer & LAST != 0 || got.is_empty(),
+                    if short && !last && !got.is_empty() {
+                        End::Short
+                    } else {
+                        End::Done(last || got.is_empty())
+                    },
                 )
             }
             UsbReply::Nak => return End::Nak,
             UsbReply::Stall => return End::Stall,
             UsbReply::Ack | UsbReply::Nothing => return End::Timeout,
         };
-        self.finish(at, value, which, control, bit);
-        End::Done(last)
+        let over = !matches!(end, End::Done(false));
+        self.finish(at, value, which, control, bit, over);
+        end
     }
 
     /// The next packet of the transfer that the firmware has started.
@@ -500,6 +534,7 @@ impl UsbCtrl {
                     self.sie_status |= TRANS_COMPLETE;
                 }
             }
+            End::Short => self.running = false,
             End::NotReady => self.packet_at = self.now + 1.0,
             End::Nak => {
                 self.sie_status |= NAK_REC;
@@ -536,7 +571,7 @@ impl UsbCtrl {
             let out = target >> 25 & 1 != 0;
             let bit = 2 * n + usize::from(out);
             match self.exchange(target, out, control, 0x80 + 8 * n, bit) {
-                End::Done(_) | End::NotReady | End::Nak => {}
+                End::Done(_) | End::Short | End::NotReady | End::Nak => {}
                 End::Stall => self.sie_status |= STALL_REC,
                 End::Timeout => self.sie_status |= RX_TIMEOUT,
                 End::WrongData => self.sie_status |= DATA_SEQ_ERROR,
@@ -565,8 +600,10 @@ impl UsbCtrl {
         let n = usize::from(endpoint & 0xF);
         let bit = 2 * n + usize::from(sent.is_some());
         let control = match n {
-            0 if self.sie_ctrl & EP0_INT_1BUF != 0 => EP_ENABLE | EP_INT_PER_BUFFER | 0x100,
-            0 => EP_ENABLE | 0x100,
+            0 => {
+                let of_sie = EP_DOUBLE | EP_INT_PER_BUFFER | EP_INT_PER_PAIR;
+                EP_ENABLE | self.sie_ctrl & of_sie | 0x100
+            }
             _ => self.word(4 * bit),
         };
         if u32::from(address) != self.addr_endp[0] & 0x7F || control & EP_ENABLE == 0 {
@@ -585,7 +622,8 @@ impl UsbCtrl {
         let len = usize::from(buffer & LEN);
         let Some((data1, bytes)) = sent else {
             let bytes = self.dpram[data..(data + len).min(4096)].to_vec();
-            self.finish(at, buffer & !(AVAILABLE | FULL), which, control, bit);
+            let over = buffer & LAST != 0;
+            self.finish(at, buffer & !(AVAILABLE | FULL), which, control, bit, over);
             return UsbReply::Data(buffer & DATA1 != 0, bytes);
         };
         if data1 != (buffer & DATA1 != 0) {
@@ -596,7 +634,12 @@ impl UsbCtrl {
         let bytes = &bytes[..bytes.len().min(len)];
         self.dpram[data..data + bytes.len()].copy_from_slice(bytes);
         let value = buffer & (LAST | DATA1) | FULL | bytes.len() as u16;
-        self.finish(at, value, which, control, bit);
+        let short = bytes.len() < len;
+        if short {
+            self.sie_status |= RX_SHORT_PACKET;
+        }
+        let over = short || buffer & LAST != 0;
+        self.finish(at, value, which, control, bit, over);
         UsbReply::Ack
     }
 
@@ -649,7 +692,7 @@ impl UsbCtrl {
         }
         match self.role {
             Role::Off => return,
-            Role::Host if self.speed == 0 => {}
+            Role::Host if self.speed == 0 => self.look_at_line(),
             Role::Host => {
                 if frame && self.sie_ctrl & (SOF_EN | KEEP_ALIVE_EN) != 0 {
                     self.frame = (self.frame + 1) & 0x7FF;
@@ -705,6 +748,7 @@ impl UsbCtrl {
             | of(SETUP_REC, 16)
             | u32::from(self.ep_abort_done != 0) << 18
             | u32::from(self.ep_status_stall_nak != 0) << 19
+            | of(RX_SHORT_PACKET, 20)
             | u32::from(self.nak_poll & EPX_STOPPED_ON_NAK != 0) << 23
     }
 
@@ -1156,6 +1200,59 @@ mod tests {
         assert!(!u.running);
     }
 
+    /// As TinyUSB 0.18 does it: an interrupt for the two buffers.
+    #[test]
+    fn host_interrupt_per_two_buffers() {
+        let mut u = host_with_ten_bytes();
+        u.write_dpram(0x100, EP_ENABLE | EP_DOUBLE | EP_INT_PER_PAIR | 0x180, 4);
+        let of = |len: u16, more: u16| u32::from(AVAILABLE | len | more);
+        u.write_dpram(0x80, of(8, SEL) | of(2, DATA1 | LAST) << 16, 4);
+        write(&mut u, SIE_CTRL, KEEP_ALIVE_EN | RECEIVE_DATA | START_TRANS);
+        run(&mut u, 25);
+        assert_eq!(u.read_dpram(0x80, 2) as u16, FULL | 8);
+        assert_eq!(u.read32(BUFF_STATUS), 0, "one of the two");
+        run(&mut u, 100);
+        assert_eq!(u.read32(BUFF_STATUS), 1);
+        write(&mut u, BUFF_STATUS, 1);
+        assert_eq!(u.read32(BUFF_STATUS), 0);
+        assert_eq!(u.read32(SIE_STATUS) & RX_SHORT_PACKET, 0);
+    }
+
+    #[test]
+    fn a_short_packet_ends_the_hosts_transfer() {
+        for int in [EP_INT_PER_BUFFER, EP_INT_PER_PAIR] {
+            let mut u = host_with_ten_bytes();
+            write(&mut u, INTE, 1 << 20);
+            u.write_dpram(0x100, EP_ENABLE | EP_DOUBLE | int | 0x180, 4);
+            let of = |more: u16| u32::from(AVAILABLE | 64 | more);
+            u.write_dpram(0x80, of(SEL) | of(DATA1 | LAST) << 16, 4);
+            write(&mut u, SIE_CTRL, KEEP_ALIVE_EN | RECEIVE_DATA | START_TRANS);
+            assert!(run(&mut u, 200));
+            assert!(!u.running);
+            assert_eq!(u.read32(BUFF_STATUS), 1);
+            assert_eq!(u.read32(BUFF_CPU_SHOULD_HANDLE), 0);
+            assert_eq!(u.read_dpram(0x80, 2) as u16, FULL | 8);
+            assert_eq!(u.read_dpram(0x82, 2) as u16, AVAILABLE | 64 | DATA1 | LAST);
+            let status = u.read32(SIE_STATUS);
+            assert_eq!(status & (RX_SHORT_PACKET | NAK_REC), RX_SHORT_PACKET);
+            assert_eq!(status & TRANS_COMPLETE, 0, "for LAST and for no data only");
+        }
+    }
+
+    #[test]
+    fn host_sees_one_device_go_before_the_next_comes() {
+        let mut u = host_with_ten_bytes();
+        u.plug(Some(UsbPlug::Device(Box::new(TenBytes::default()))));
+        assert_eq!(u.read32(INTR) & 1, 1);
+        assert_eq!(u.read32(SIE_STATUS) & SPEED, 0);
+        write(&mut u, SIE_STATUS, SPEED);
+        run(&mut u, 149_000);
+        assert_eq!(u.read32(INTR) & 1, 0);
+        run(&mut u, 2000);
+        assert_eq!(u.read32(INTR) & 1, 1);
+        assert_eq!(u.read32(SIE_STATUS) & SPEED, 1 << 8);
+    }
+
     #[test]
     fn host_polls_interrupt_endpoints_by_itself() {
         let mut u = host_with_ten_bytes();
@@ -1226,9 +1323,9 @@ mod tests {
         let mut u = UsbCtrl::new();
         u.plug(Some(UsbPlug::Host(Box::new(Scripted(script.clone())))));
         write(&mut u, MAIN_CTRL, CONTROLLER_EN);
-        write(&mut u, SIE_CTRL, EP0_INT_1BUF);
+        write(&mut u, SIE_CTRL, EP_INT_PER_BUFFER);
         assert!(script.lock().unwrap().there.is_empty(), "no pull-up yet");
-        write(&mut u, SIE_CTRL, EP0_INT_1BUF | PULLUP_EN);
+        write(&mut u, SIE_CTRL, EP_INT_PER_BUFFER | PULLUP_EN);
         assert_eq!(script.lock().unwrap().there, [true]);
         write(&mut u, INTE, 1 << 12);
         script.lock().unwrap().packets.push_back(UsbPacket::Reset);
@@ -1282,6 +1379,40 @@ mod tests {
         run(&mut u, 3100);
         assert_ne!(u.read32(SIE_STATUS) & SUSPENDED, 0);
         assert_eq!(script.lock().unwrap().there, [true, false]);
+    }
+
+    /// As TinyUSB 0.18 does it with an IN of more than 64 bytes; and endpoint 0
+    /// with SIE_CTRL's bits.
+    #[test]
+    fn device_interrupt_per_two_buffers() {
+        for endpoint in [0, 1] {
+            let script = Arc::new(Mutex::new(Script::default()));
+            let mut u = UsbCtrl::new();
+            u.plug(Some(UsbPlug::Host(Box::new(Scripted(script.clone())))));
+            write(&mut u, MAIN_CTRL, CONTROLLER_EN);
+            let how = EP_DOUBLE | EP_INT_PER_PAIR;
+            write(&mut u, SIE_CTRL, PULLUP_EN | how);
+            u.write_dpram(8, EP_ENABLE | how | 0x100, 4);
+            u.dpram[0x100..0x140].fill(1);
+            u.dpram[0x140..0x180].fill(2);
+            let of = |more: u16| u32::from(AVAILABLE | FULL | 64 | more);
+            let buffers = 0x80 + 8 * u32::from(endpoint);
+            u.write_dpram(buffers, of(SEL) | of(DATA1 | LAST) << 16, 4);
+            let bit = 1 << (2 * endpoint);
+            for status in [0, bit] {
+                let packet = UsbPacket::In(0, endpoint);
+                script.lock().unwrap().packets.push_back(packet);
+                run(&mut u, 500);
+                assert_eq!(u.read32(BUFF_STATUS), status);
+            }
+            assert_eq!(
+                script.lock().unwrap().replies,
+                [
+                    UsbReply::Data(false, vec![1; 64]),
+                    UsbReply::Data(true, vec![2; 64])
+                ]
+            );
+        }
     }
 
     // --- Bus-level integration -------------------------------------------
