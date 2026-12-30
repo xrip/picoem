@@ -3,7 +3,8 @@
 Runs a firmware image on the emulated RP2350: from the boot ROM on, both
 cores, with UART0 on the console. The emulator is `rp2350-emu`; this is what
 stands around the chip: memory, a card, a monitor, a listener, a keyboard, a
-mouse, a pad and what is in the USB port, and a script that uses them.
+mouse, a pad, what is in the USB port and what is at a serial line, and a
+script that uses them.
 
 ```bash
 cargo run --release -p rp2350-run -- firmware.uf2 FLASH=4 PSRAM=8 SD=card
@@ -29,8 +30,10 @@ What a board has outside the chip is off if its key is not given, or 0:
 | `KEYBOARD=1` | a PS/2 keyboard, CLK on GPIO 2, DAT on 3 |
 | `MOUSE=1` | a PS/2 mouse with a wheel, CLK on GPIO 0, DAT on 1. A console on UART0 has the same pins |
 | `PAD=1` | an NES pad: CLK on GPIO 20, LATCH 21, DATA 26 |
-| `USB=KEYBOARD` | what is in the USB port at the start: `KEYBOARD`, `MOUSE`, `STICK` or `COMPUTER`. A script can change it |
+| `USB=KEYBOARD` | what is in the USB port at the start: `KEYBOARD`, `MOUSE`, `STICK`, `COMPUTER`, or a serial adapter, `ACM` or `CH340`. A script can change it |
 | `STICK=PATH` | what the USB stick holds: an image or a folder, as with `SD` |
+| `USB_SERIAL=PORT` | what is at the other end of the serial adapter in the USB port: a program at that TCP port of this computer |
+| `SERIAL=38:PORT` | the same for a UART of the chip: TX is GPIO 38, RX the next one |
 
 The pins are those of the Murmulator 2.0. With `SCREEN` and `SOUND` its
 detection by the pins works too: GPIO 12 and 13 are held low with `VGA`,
@@ -101,10 +104,11 @@ One command a line, one after the other; `#` begins a line that is skipped.
 | `wheel N` | the wheel turns, towards the user if `N` is above 0 |
 | `click`, `click right`, `click middle` | a button down and up |
 | `hold`, `drop` | the button down, the button up; `right` and `middle` as with `click` |
-| `plug WHAT`, `unplug` | `keyboard`, `mouse`, `stick` or `computer` goes into the USB port, or what is there goes. The firmware sees one device go before the next one comes, 150 ms later |
+| `plug WHAT`, `unplug` | `keyboard`, `mouse`, `stick`, `acm`, `ch340` or `computer` goes into the USB port, or what is there goes. The firmware sees one device go before the next one comes, 150 ms later |
 | `disk read BLOCK COUNT FILE` | the computer in the USB port reads blocks of 512 bytes from the board's disk into a file |
 | `disk write BLOCK FILE` | it writes a file there |
 | `disk eject` | it ejects the disk |
+| `noise N` | the serial adapter in the USB port does not hear the next N acknowledgements, and sends the same data again |
 | `pad A+Right` | what is held on the pad from now on: `A`, `B`, `Select`, `Start`, `Up`, `Down`, `Left`, `Right`; `pad` alone releases all |
 | `picture FILE` | the screen as it is, as a PNG |
 
@@ -150,9 +154,25 @@ brackets, for `until`:
 | `[computer: the device is gone]` | the firmware has left the bus |
 | `[computer: WRONG: ...]` | the device has not answered as it should |
 
+## Serial lines
+
+What is at a serial line, a modem or a Wi-Fi module, is a program of its own,
+which listens at a TCP port of this computer before the run starts. The runner
+connects to it, and the bytes go both ways as they are. In the chip's time they
+go at the baud rate that the firmware has set, so a UART's FIFO can overflow,
+and so can the 128 bytes that the USB adapter keeps for the host. The program
+itself has the computer's time, which is faster: do not let it give up early.
+
+A line has more than bytes. If the program listens at the next port too, it is
+told there, one order a line: `speed 115384` when the baud rate changes, as the
+divider makes it, and `reset` when the adapter's RTS goes off while DTR is off,
+which starts an ESP32 at the usual circuit anew.
+
+`SERIAL` is connected while both pins are given to the UART, function 2 or 11.
+With UART0 there, the console is only at the USB port.
+
 ## Not there
 
-USB hubs, isochronous transfers, remote wake-up, errors on the wire; the
-UART's receive interrupts; a restart by the watchdog; images for the SRAM;
-HSTX in coupled mode; the time that HSTX's expander takes to get a word from
-its FIFO.
+USB hubs, isochronous transfers, remote wake-up, errors on the wire but for
+`noise`; a restart by the watchdog; images for the SRAM; HSTX in coupled mode;
+the time that HSTX's expander takes to get a word from its FIFO.

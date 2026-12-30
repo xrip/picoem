@@ -16,6 +16,11 @@ public release simply ships those current versions.
 
 ### Added
 
+- **`rp2350-emu` UART receive side** (`Emulator::uart_arrive`,
+  `uart_on_the_line`, `uart_baud`): bytes that come at the baud rate, the
+  receive and timeout interrupts, overruns. `rp2350-run` has a program at a TCP
+  port at the chip's pins, `SERIAL=`, or behind a serial adapter in the USB
+  port, `USB=ACM` or `CH340` with `USB_SERIAL=`, and the script command `noise`.
 - **`rp2350-emu` USB controller** (`Emulator::plug_usb`, `UsbDevice`, `UsbHost`):
   both roles, packet by packet; not in the threaded runtime. `rp2350-run` has a
   keyboard, a mouse, a stick or a computer at it with `USB=` and `STICK=`, and
@@ -98,6 +103,9 @@ public release simply ships those current versions.
 
 ### Fixed
 
+- **`rp2350-emu` UART1, SPI1 and I2C1 are at 0x4007_8000, 0x4008_8000 and
+  0x4009_8000**, as in the SDK's addressmap.h. They were 0x4000 lower, so real
+  firmware did not find them.
 - **PIO autopush with the RX FIFO full**: the IN that reaches the threshold
   stalls until there is room. It left the push to the next IN, so the last
   byte of a transfer never came if the program was slow to take the others.

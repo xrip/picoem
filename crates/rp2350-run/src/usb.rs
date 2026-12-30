@@ -1,5 +1,5 @@
-//! What can be plugged into the USB port: a keyboard or a mouse, a stick, or
-//! a computer, which has a use for a serial port and for a disk.
+//! What can be plugged into the USB port: a keyboard or a mouse, a stick, a
+//! serial adapter, or a computer, which has a use for a serial port and for a disk.
 
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -9,6 +9,7 @@ use picoem_devices::ps2::Key;
 use rp2350_emu::{Emulator, SdBlockStore, UsbDevice, UsbHost, UsbPacket, UsbPlug, UsbReply};
 
 use crate::keys::Usb;
+use crate::serial::Adapter;
 
 const BLOCK: usize = 512;
 
@@ -73,6 +74,14 @@ trait Function: Send {
     fn output(&mut self, _endpoint: u8, _data: &[u8]) -> bool {
         false
     }
+    /// Vendor and product: pid.codes' product for tests.
+    fn ids(&self) -> (u16, u16) {
+        (0x1209, 0x0001)
+    }
+    /// It has heard that the host has got the data of its last IN.
+    fn hears_ack(&mut self, _endpoint: u8) -> bool {
+        true
+    }
 }
 
 /// Where a control transfer is.
@@ -120,27 +129,14 @@ impl<F: Function> Gadget<F> {
 
     fn descriptor(&self, kind: u8, index: u8) -> Option<Vec<u8>> {
         Some(match (kind, index) {
-            (DEVICE, _) => vec![
-                18,
-                DEVICE,
-                0x10,
-                0x01,
-                0,
-                0,
-                0,
-                self.packet() as u8,
-                // pid.codes' product for tests
-                0x09,
-                0x12,
-                0x01,
-                0x00,
-                0x00,
-                0x01,
-                0,
-                1,
-                0,
-                1,
-            ],
+            (DEVICE, _) => {
+                let (vendor, product) = self.function.ids();
+                let mut all = vec![18, DEVICE, 0x10, 0x01, 0, 0, 0, self.packet() as u8];
+                all.extend(vendor.to_le_bytes());
+                all.extend(product.to_le_bytes());
+                all.extend([0x00, 0x01, 0, 1, 0, 1]);
+                all
+            }
             (CONFIGURATION, 0) => {
                 let (count, interfaces) = self.function.interfaces();
                 let len = (9 + interfaces.len()) as u16;
@@ -306,6 +302,9 @@ impl<F: Function> UsbDevice for Gadget<F> {
 
     fn taken(&mut self, endpoint: u8) {
         let n = usize::from(endpoint);
+        if n != 0 && !self.function.hears_ack(endpoint) {
+            return;
+        }
         self.given[n] = None;
         self.data1[1][n] ^= true;
         // The new address counts from the end of SET_ADDRESS
@@ -594,6 +593,98 @@ impl Function for Stick {
             _ => return false,
         }
         true
+    }
+}
+
+/// A serial adapter, as most boards with an ESP32 have one: a class device,
+/// or a CH340 with its own requests and its small packets.
+struct Serial {
+    adapter: Arc<Mutex<Adapter>>,
+    ch340: bool,
+}
+
+impl Function for Serial {
+    fn is_low_speed(&self) -> bool {
+        false
+    }
+
+    fn name(&self) -> &'static str {
+        if self.ch340 { "USB Serial" } else { "Serial" }
+    }
+
+    fn ids(&self) -> (u16, u16) {
+        if self.ch340 {
+            (0x1A86, 0x7523)
+        } else {
+            (0x1209, 0x0001)
+        }
+    }
+
+    fn interfaces(&self) -> (u8, Vec<u8>) {
+        if self.ch340 {
+            let mut all = vec![9, INTERFACE, 0, 0, 3, 0xFF, 1, 2, 0];
+            all.extend([7, ENDPOINT, 0x82, 2, 32, 0, 0]);
+            all.extend([7, ENDPOINT, 0x02, 2, 32, 0, 0]);
+            all.extend([7, ENDPOINT, 0x81, 3, 8, 0, 1]);
+            return (1, all);
+        }
+        let mut all = vec![9, INTERFACE, 0, 0, 1, 2, 2, 1, 0];
+        // Header, call management, abstract control with its requests, union
+        all.extend([5, 0x24, 0, 0x10, 0x01, 5, 0x24, 1, 0, 1]);
+        all.extend([4, 0x24, 2, 2, 5, 0x24, 6, 0, 1]);
+        all.extend([7, ENDPOINT, 0x81, 3, 8, 0, 16]);
+        all.extend([9, INTERFACE, 1, 0, 2, 10, 0, 0, 0]);
+        all.extend([7, ENDPOINT, 0x82, 2, 64, 0, 0]);
+        all.extend([7, ENDPOINT, 0x02, 2, 64, 0, 0]);
+        (2, all)
+    }
+
+    fn configured(&mut self, _: bool) {}
+
+    fn control(&mut self, request: [u8; 8], data: &[u8]) -> Option<Vec<u8>> {
+        let mut adapter = lock(&self.adapter);
+        let value = u16::from_le_bytes([request[2], request[3]]);
+        // A CH340's divisor and prescaler, for the registers 0x13 and 0x12
+        let baud = || {
+            let clock = [11_719, 93_750, 750_000, 6_000_000];
+            match (request[5], request[4] & 7) {
+                (0xF3, 7) => 921_600,
+                (0xD9, 7) => 307_200,
+                (divisor, scale) => clock[usize::from(scale & 3)] / (256 - u64::from(divisor)),
+            }
+        };
+        match (self.ch340, request[0], request[1]) {
+            // SET_LINE_CODING, SET_CONTROL_LINE_STATE
+            (false, 0x21, 0x20) if data.len() == 7 => {
+                adapter.baud = u32::from_le_bytes([data[0], data[1], data[2], data[3]]).into();
+            }
+            (false, 0x21, 0x22) => adapter.lines(value & 1 != 0, value & 2 != 0),
+            // Its version, and a register
+            (true, 0xC0, 0x5F | 0x95) => return Some(vec![0x31, 0]),
+            (true, 0x40, 0xA1) => adapter.baud = baud(),
+            (true, 0x40, 0x9A) if value == 0x1312 => adapter.baud = baud(),
+            (true, 0x40, 0x9A) => {}
+            // The levels of its pins: 0 is on
+            (true, 0x40, 0xA4) => adapter.lines(value & 0x20 == 0, value & 0x40 == 0),
+            _ => return None,
+        }
+        Some(Vec::new())
+    }
+
+    fn input(&mut self, endpoint: u8) -> Option<Vec<u8>> {
+        let packet = if self.ch340 { 32 } else { 64 };
+        (endpoint == 2).then(|| lock(&self.adapter).input(packet))?
+    }
+
+    fn output(&mut self, _: u8, data: &[u8]) -> bool {
+        lock(&self.adapter).output(data)
+    }
+
+    fn hears_ack(&mut self, _: u8) -> bool {
+        let mut adapter = lock(&self.adapter);
+        let hears = adapter.noise == 0;
+        adapter.noise = adapter.noise.saturating_sub(1);
+        hears
     }
 }
 
@@ -1067,6 +1158,7 @@ impl Bus {
 enum Plugged {
     Hands(Arc<Mutex<Hands>>),
     Stick,
+    Serial(Arc<Mutex<Adapter>>),
     Computer(Arc<Mutex<Desk>>),
 }
 
@@ -1075,17 +1167,21 @@ pub struct Port {
     plugged: Option<Plugged>,
     /// The files for a stick.
     stick: Option<String>,
+    /// The TCP port for a serial adapter.
+    serial: Option<u16>,
 }
 
 impl Port {
     pub fn new(
         what: Option<Usb>,
         stick: Option<String>,
+        serial: Option<u16>,
         emu: &mut Emulator,
     ) -> Result<Self, String> {
         let mut port = Self {
             plugged: None,
             stick,
+            serial,
         };
         if what.is_some() {
             port.plug(what, emu)?;
@@ -1122,6 +1218,18 @@ impl Port {
                     Some(UsbPlug::Device(Box::new(device))),
                 )
             }
+            Some(Usb::Acm | Usb::Ch340) => {
+                let port = self.serial.ok_or("an adapter without USB_SERIAL=")?;
+                let adapter = Arc::new(Mutex::new(Adapter::new(port)?));
+                let device = Gadget::new(Serial {
+                    adapter: adapter.clone(),
+                    ch340: what == Some(Usb::Ch340),
+                });
+                (
+                    Some(Plugged::Serial(adapter)),
+                    Some(UsbPlug::Device(Box::new(device))),
+                )
+            }
             Some(Usb::Computer) => {
                 let desk = Arc::new(Mutex::new(Desk::default()));
                 let host = Computer {
@@ -1143,6 +1251,14 @@ impl Port {
     pub fn hands(&self, mouse: bool) -> Option<MutexGuard<'_, Hands>> {
         match &self.plugged {
             Some(Plugged::Hands(hands)) => Some(lock(hands)).filter(|h| h.is_mouse == mouse),
+            _ => None,
+        }
+    }
+
+    /// The serial adapter in the port.
+    pub fn adapter(&self) -> Option<MutexGuard<'_, Adapter>> {
+        match &self.plugged {
+            Some(Plugged::Serial(adapter)) => Some(lock(adapter)),
             _ => None,
         }
     }

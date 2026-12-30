@@ -28,6 +28,7 @@ enum Step {
     Pad(u8),
     Plug(Option<Usb>),
     Disk(Job),
+    Noise(usize),
     Picture(String),
 }
 
@@ -153,6 +154,7 @@ fn line(line: &str, keys: &Keys, plugged: Option<Usb>) -> Result<Vec<Step>, Stri
         }
         "unplug" => vec![Step::Plug(None)],
         "disk" => vec![Step::Disk(disk(rest)?)],
+        "noise" => vec![Step::Noise(number(rest)?)],
         "picture" if !rest.is_empty() => vec![Step::Picture(rest.into())],
         _ => return Err(format!("{command}: no such command")),
     };
@@ -160,7 +162,9 @@ fn line(line: &str, keys: &Keys, plugged: Option<Usb>) -> Result<Vec<Step>, Stri
     let (key, there) = match steps[0] {
         Step::Wait(_) | Step::Until(_) | Step::Console(_) | Step::Disk(_) => return Ok(steps),
         Step::Plug(Some(Usb::Stick)) => ("STICK=", keys.stick.is_some()),
+        Step::Plug(Some(Usb::Acm | Usb::Ch340)) => ("USB_SERIAL=", keys.usb_serial.is_some()),
         Step::Plug(_) => return Ok(steps),
+        Step::Noise(_) => ("USB=ACM or CH340", usb(Usb::Acm) || usb(Usb::Ch340)),
         Step::Down(_) | Step::Up(_) => ("KEYBOARD=1", keys.keyboard || usb(Usb::Keyboard)),
         Step::Move(..) | Step::Wheel(_) | Step::ButtonDown(_) | Step::ButtonUp(_) => {
             ("MOUSE=1", keys.mouse || usb(Usb::Mouse))
@@ -282,6 +286,10 @@ impl Script {
                     Some(mut desk) => desk.order(job.clone())?,
                     None => return Err("disk without a computer in the USB port".into()),
                 },
+                Step::Noise(n) => match outside.usb.adapter() {
+                    Some(mut adapter) => adapter.noise = *n,
+                    None => return Err("noise without a serial adapter".into()),
+                },
                 Step::Pad(held) => outside.pad.iter_mut().for_each(|p| p.set(*held)),
                 Step::Picture(path) => {
                     outside.collect(emu);
@@ -377,6 +385,8 @@ mod tests {
             "plug",
             "plug stick",
             "disk read 5",
+            "plug acm",
+            "noise 1",
         ] {
             let e = steps(&format!("wait 1\n{bad}")).unwrap_err();
             assert!(e.starts_with("s:2: "), "{e}");

@@ -1,7 +1,7 @@
 //! RP2350 UART peripheral (PL011-derived; datasheet §12.1).
 //!
 //! Phase 2 of the RP2350 peripheral coverage plan (HLD V5 §6 row 2).
-//! UART0 lives at `0x4007_0000`, UART1 at `0x4007_4000`.
+//! UART0 lives at `0x4007_0000`, UART1 at `0x4007_8000`.
 //!
 //! Mirrors the RP2040 UART (`rp2040_emu::peripherals::uart`) idioms
 //! verbatim — same PL011 register surface, same byte-lane narrow-access
@@ -42,8 +42,8 @@ use crate::irq::IRQ_UART0_IRQ;
 
 /// UART0 base (RP2350 datasheet §12.1.1).
 pub const UART0_BASE: u32 = 0x4007_0000;
-/// UART1 base (RP2350 datasheet §12.1.1, 4 KB stride).
-pub const UART1_BASE: u32 = 0x4007_4000;
+/// UART1 base (RP2350 datasheet §12.1.1).
+pub const UART1_BASE: u32 = 0x4007_8000;
 
 /// Offset: `UARTDR` — data register (byte side-effect: FIFO push/pop).
 pub const UARTDR: u32 = 0x000;
@@ -132,6 +132,11 @@ const UART_INT_MASK: u32 = UART_INT_CTS
 /// FIFO depth (both TX and RX) when `UARTLCR_H.FEN=1`.
 pub const UART_FIFO_DEPTH: usize = 16;
 
+/// UARTDR's overrun flag, beside the byte.
+const UARTDR_OE: u32 = 1 << 11;
+/// UARTRSR's.
+const UARTRSR_OE: u32 = 1 << 3;
+
 /// PL011 peripheral ID bytes (PID0..3). PL011 r1p5 canonical values.
 const PERIPH_ID: [u32; 4] = [0x11, 0x10, 0x34, 0x00];
 /// PrimeCell ID constants — identical across all PrimeCell peripherals.
@@ -154,6 +159,14 @@ pub struct UartRegs {
     rx_fifo: VecDeque<u8>,
     /// What has left the TX pin, if the host listens ([`Self::listen`]).
     heard: Option<Vec<u8>>,
+    /// What is on its way to the RX pin ([`Self::arrive`]).
+    line: VecDeque<u8>,
+    /// sysclk cycles since the last byte from there.
+    line_cycles: u64,
+    /// sysclk cycles since the RX FIFO got or gave a byte: the timeout's.
+    rx_quiet: u64,
+    /// A byte was lost, and none has got into the RX FIFO since.
+    overrun: bool,
     /// Accumulated sysclk cycles since the last byte was popped from
     /// the TX FIFO. When `>= sysclks_per_byte`, one byte drains.
     tx_cycle_accum: u64,
@@ -186,6 +199,10 @@ impl UartRegs {
             tx_fifo: VecDeque::with_capacity(UART_FIFO_DEPTH),
             rx_fifo: VecDeque::with_capacity(UART_FIFO_DEPTH),
             heard: None,
+            line: VecDeque::new(),
+            line_cycles: 0,
+            rx_quiet: 0,
+            overrun: false,
             tx_cycle_accum: 0,
             nvic_irq,
             dreq_tx,
@@ -215,15 +232,61 @@ impl UartRegs {
     }
 
     /// A byte arrives at the RX pin. `false`: the FIFO is full, or the UART
-    /// is off, and the host keeps the byte. Firmware that polls UARTFR sees
-    /// it; the RX interrupts are not modelled.
+    /// is off, and the host keeps the byte.
     pub fn receive(&mut self, byte: u8) -> bool {
         let room = self.rx_fifo.len() < self.tx_capacity();
         if !self.is_enabled() || !room {
             return false;
         }
-        self.rx_fifo.push_back(byte);
+        self.push_rx(byte);
         true
+    }
+
+    /// Bytes on the wire to the RX pin. Unlike those of [`Self::receive`]
+    /// they come at the baud rate, one after the other, and what the RX FIFO
+    /// has no room for is lost.
+    pub fn arrive(&mut self, bytes: &[u8]) {
+        if self.line.is_empty() {
+            self.line_cycles = 0;
+        }
+        self.line.extend(bytes);
+    }
+
+    /// How many bytes are still on that wire.
+    pub fn on_the_line(&self) -> usize {
+        self.line.len()
+    }
+
+    /// The baud rate, 0 if the UART is off.
+    pub fn baud(&self, clock_tree: &ClockTree) -> u64 {
+        let div_64 = u64::from(self.ibrd & 0xFFFF) * 64 + u64::from(self.fbrd & 0x3F);
+        if !self.is_enabled() || div_64 == 0 {
+            return 0;
+        }
+        clock_tree.peri_hz() * 4 / div_64
+    }
+
+    /// The RX FIFO gets a byte; there is room.
+    fn push_rx(&mut self, byte: u8) {
+        self.rx_fifo.push_back(byte);
+        self.rx_quiet = 0;
+        self.overrun = false;
+        if self.rx_fifo.len() >= self.rx_threshold() {
+            self.ris |= UART_INT_RX;
+        }
+    }
+
+    /// `UARTIFLS.RXIFLSEL`: so many bytes raise the receive interrupt.
+    fn rx_threshold(&self) -> usize {
+        let cap = UART_FIFO_DEPTH;
+        match self.ifls >> 3 & 7 {
+            _ if !self.fifos_enabled() => 1,
+            0 => cap / 8,
+            1 => cap / 4,
+            3 => (cap * 3) / 4,
+            4 => (cap * 7) / 8,
+            _ => cap / 2,
+        }
     }
 
     /// DREQ index for TX FIFO (consumed by the DMA matrix).
@@ -326,8 +389,7 @@ impl UartRegs {
         }
     }
 
-    /// Recompute `ris` from the live TX FIFO state. Phase 2 models TX
-    /// only; RX path is deferred.
+    /// Recompute `ris` from the live TX FIFO state.
     fn refresh_tx_interrupt(&mut self) {
         let lvl = self.tx_fifo.len();
         let thresh = self.tx_fill_threshold();
@@ -366,7 +428,10 @@ impl UartRegs {
     /// Read a UART register by offset.
     pub fn read32(&mut self, offset: u32) -> u32 {
         match offset {
-            UARTDR => self.read_dr() as u32,
+            UARTDR => {
+                let oe = if self.overrun { UARTDR_OE } else { 0 };
+                u32::from(self.read_dr()) | oe
+            }
             UARTRSR_ECR => self.rsr_ecr & 0xF,
             UARTFR => self.fr_read(),
             UARTILPR => 0,
@@ -486,7 +551,46 @@ impl UartRegs {
     /// Read UARTDR. If the RX FIFO has data, pop the head byte;
     /// otherwise return 0.
     fn read_dr(&mut self) -> u8 {
-        self.rx_fifo.pop_front().unwrap_or(0)
+        let byte = self.rx_fifo.pop_front().unwrap_or(0);
+        self.rx_quiet = 0;
+        if self.rx_fifo.len() < self.rx_threshold() {
+            self.ris &= !UART_INT_RX;
+        }
+        if self.rx_fifo.is_empty() {
+            self.ris &= !UART_INT_RT;
+        }
+        byte
+    }
+
+    /// The receiving side: what is on the wire gets into the FIFO, and what
+    /// stays there raises the timeout after 32 bits' time.
+    fn tick_rx(&mut self, cycles: u32, clock_tree: &ClockTree, irqs: &mut u64) {
+        if !self.is_enabled() || self.cr & UARTCR_RXE == 0 {
+            self.line.clear();
+            return;
+        }
+        let byte_time = self.sysclks_per_byte(clock_tree);
+        if !self.line.is_empty() {
+            self.line_cycles = self.line_cycles.saturating_add(u64::from(cycles));
+            while self.line_cycles >= byte_time
+                && let Some(byte) = self.line.pop_front()
+            {
+                self.line_cycles -= byte_time;
+                if self.rx_fifo.len() < self.tx_capacity() {
+                    self.push_rx(byte);
+                } else {
+                    self.overrun = true;
+                    self.rsr_ecr |= UARTRSR_OE;
+                    self.ris |= UART_INT_OE;
+                }
+            }
+        } else if !self.rx_fifo.is_empty() {
+            self.rx_quiet = self.rx_quiet.saturating_add(u64::from(cycles));
+            if self.rx_quiet >= byte_time.saturating_mul(32) / 10 {
+                self.ris |= UART_INT_RT;
+            }
+        }
+        self.route_irq(irqs);
     }
 
     /// Push a byte into the TX FIFO. If the UART is disabled or
@@ -517,6 +621,9 @@ impl UartRegs {
 
     /// Advance the UART by `cycles` system-clock cycles.
     pub fn tick(&mut self, cycles: u32, clock_tree: &ClockTree, irqs: &mut u64) {
+        if !self.line.is_empty() || !self.rx_fifo.is_empty() {
+            self.tick_rx(cycles, clock_tree, irqs);
+        }
         if cycles == 0 || !self.is_tx_enabled() || self.tx_fifo.is_empty() {
             return;
         }
@@ -535,7 +642,7 @@ impl UartRegs {
                 heard.push(byte);
             }
             if loopback && self.rx_fifo.len() < rx_cap {
-                self.rx_fifo.push_back(byte);
+                self.push_rx(byte);
             }
         }
         self.refresh_tx_interrupt();
@@ -568,6 +675,80 @@ mod tests {
             ref_clk_hz: 12_000_000,
             peri_clk_hz: peri,
         }
+    }
+
+    // --- receive ------------------------------------------------------
+
+    /// 115200 baud, FIFOs on, the receive interrupts on.
+    fn receiver() -> UartRegs {
+        let mut u = u0();
+        u.cr = UARTCR_UARTEN | UARTCR_RXE | UARTCR_TXE;
+        u.lcr_h = UARTLCR_H_FEN;
+        u.ibrd = 81;
+        u.fbrd = 24;
+        u.imsc = UART_INT_RX | UART_INT_RT;
+        u
+    }
+
+    #[test]
+    fn the_receive_interrupt_comes_with_half_a_fifo() {
+        let (mut u, tree) = (receiver(), tree(SYS_HZ));
+        assert_eq!(u.baud(&tree), 115_207);
+        let byte = u.sysclks_per_byte(&tree) as u32;
+        u.arrive(&[7; UART_FIFO_DEPTH / 2]);
+        let mut irqs = 0;
+        u.tick(byte * (UART_FIFO_DEPTH as u32 / 2 - 1), &tree, &mut irqs);
+        assert_eq!((irqs, u.on_the_line()), (0, 1));
+        u.tick(byte, &tree, &mut irqs);
+        assert_eq!(irqs, 1 << UART0_IRQ);
+        assert_eq!(u.read32(UARTMIS), UART_INT_RX);
+        assert_eq!(u.read32(UARTDR), 7);
+        assert_eq!(u.read32(UARTMIS), 0, "one less, and it is over");
+    }
+
+    #[test]
+    fn a_few_bytes_raise_the_timeout() {
+        let (mut u, tree) = (receiver(), tree(SYS_HZ));
+        let byte = u.sysclks_per_byte(&tree) as u32;
+        assert!(u.receive(1) && u.receive(2));
+        let mut irqs = 0;
+        u.tick(byte * 3, &tree, &mut irqs);
+        assert_eq!(irqs, 0);
+        u.tick(byte, &tree, &mut irqs);
+        assert_eq!(irqs, 1 << UART0_IRQ);
+        assert_eq!(u.read32(UARTMIS), UART_INT_RT);
+        u.read32(UARTDR);
+        assert_eq!(u.read32(UARTMIS), UART_INT_RT, "one is left");
+        u.read32(UARTDR);
+        assert_eq!(u.read32(UARTMIS), 0);
+    }
+
+    #[test]
+    fn what_a_full_fifo_does_not_take_is_lost() {
+        let (mut u, tree) = (receiver(), tree(SYS_HZ));
+        let byte = u.sysclks_per_byte(&tree) as u32;
+        let sent: Vec<u8> = (0..UART_FIFO_DEPTH as u8 + 2).collect();
+        u.arrive(&sent);
+        u.tick(byte * sent.len() as u32, &tree, &mut 0);
+        assert_eq!(u.on_the_line(), 0);
+        assert_ne!(u.read32(UARTRIS) & UART_INT_OE, 0);
+        assert_eq!(u.read32(UARTDR), UARTDR_OE);
+        u.arrive(&[99]);
+        u.tick(byte, &tree, &mut 0);
+        for want in sent[1..UART_FIFO_DEPTH].iter().chain(&[99]) {
+            assert_eq!(u.read32(UARTDR), u32::from(*want));
+        }
+        assert_ne!(u.read32(UARTFR) & UARTFR_RXFE, 0);
+    }
+
+    #[test]
+    fn nobody_listens_while_the_uart_is_off() {
+        let (mut u, tree) = (receiver(), tree(SYS_HZ));
+        u.cr = 0;
+        assert_eq!(u.baud(&tree), 0);
+        u.arrive(b"ready");
+        u.tick(1, &tree, &mut 0);
+        assert_eq!(u.on_the_line(), 0);
     }
 
     // --- reset / defaults ---------------------------------------------

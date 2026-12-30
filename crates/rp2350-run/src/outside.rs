@@ -1,6 +1,6 @@
 //! What the keys plug into the board beside the memories: a monitor, a
-//! listener at the sound, a keyboard, a mouse, a pad and the USB port. The
-//! pins are the Murmulator 2.0's.
+//! listener at the sound, a keyboard, a mouse, a pad, the USB port and a serial
+//! line. The pins are the Murmulator 2.0's.
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -12,6 +12,7 @@ use picoem_devices::{Keyboard, Link, Monitor, Mouse, NesPad, Picture};
 use rp2350_emu::{Emulator, HstxSent};
 
 use crate::keys::{Keys, Screen, Sound};
+use crate::serial::Wire;
 use crate::usb::Port;
 
 /// CLK; DATA is the next one.
@@ -101,6 +102,8 @@ pub struct Outside {
     pub mouse: Option<Mouse>,
     pub pad: Option<NesPad>,
     pub usb: Port,
+    pub serial: Option<Wire>,
+    now: u64,
     /// Pins that are held low all the time.
     low: u64,
     /// One of them has to look at the pins in each step.
@@ -149,7 +152,12 @@ impl Outside {
             keyboard: keys.keyboard.then(Keyboard::new),
             mouse: keys.mouse.then(Mouse::new),
             pad: keys.pad.then(NesPad::new),
-            usb: Port::new(keys.usb, keys.stick.clone(), emu)?,
+            usb: Port::new(keys.usb, keys.stick.clone(), keys.usb_serial, emu)?,
+            serial: match keys.serial {
+                Some((tx, port)) => Some(Wire::new(tx, port, emu)?),
+                None => None,
+            },
+            now: 0,
             low,
             busy: keys.keyboard || keys.mouse || keys.pad || keys.sound == Some(Sound::I2s),
         })
@@ -158,6 +166,7 @@ impl Outside {
     /// After each step of the emulator, at `now` in ns.
     #[inline]
     pub fn step(&mut self, emu: &mut Emulator, now: u64) {
+        self.now = now;
         if self.busy {
             self.wires(emu, now);
         }
@@ -210,6 +219,12 @@ impl Outside {
 
     /// Now and then: takes what the chip has sent.
     pub fn collect(&mut self, emu: &mut Emulator) {
+        if let Some(wire) = &mut self.serial {
+            wire.exchange(emu);
+        }
+        if let Some(mut adapter) = self.usb.adapter() {
+            adapter.exchange(self.now);
+        }
         if let Some(monitor) = &mut self.monitor {
             monitor.keep(emu.hstx_take_sent());
         }

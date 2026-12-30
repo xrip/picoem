@@ -26028,7 +26028,7 @@ mod stage3_bus_residue {
     fn spi1_held_in_reset_narrow_reads_return_zero() {
         let mut bus = Bus::new();
         // SPI1 is held post-bootrom — narrow-DR reads are quiesced.
-        let sspdr = 0x4009_8000u32 + 0x008; // SPI1_BASE + SSPDR
+        let sspdr = 0x4008_8000u32 + 0x008; // SPI1_BASE + SSPDR
         assert_eq!(bus.read8(sspdr, 0), 0);
         assert_eq!(bus.read16(sspdr, 0), 0);
         // Narrow writes drop silently — the bus has no observable state

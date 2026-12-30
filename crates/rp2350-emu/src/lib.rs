@@ -721,6 +721,22 @@ impl Emulator {
         self.bus.uart[n].receive(byte)
     }
 
+    /// Bytes on the wire to the RX pin of UART `n`: they come at the baud
+    /// rate, and are lost if nobody takes them.
+    pub fn uart_arrive(&mut self, n: usize, bytes: &[u8]) {
+        self.bus.uart[n].arrive(bytes);
+    }
+
+    /// How many bytes are still on that wire.
+    pub fn uart_on_the_line(&self, n: usize) -> usize {
+        self.bus.uart[n].on_the_line()
+    }
+
+    /// The baud rate of UART `n`, 0 if it is off.
+    pub fn uart_baud(&self, n: usize) -> u64 {
+        self.bus.uart[n].baud(&self.bus.clock_tree)
+    }
+
     /// A host at the HSTX's pins, GPIO 12 to 19, from now on. Not modelled by
     /// the threaded runtime: there the HSTX does nothing.
     pub fn hstx_listen(&mut self) {
