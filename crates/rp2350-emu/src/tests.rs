@@ -3421,7 +3421,7 @@ fn enc_vpop(sd: u16, count: u16) -> (u16, u16) {
 
 /// Encode VSEL<cc>.F32 Sd, Sn, Sm (Armv8-M).
 /// cc ∈ {0=EQ, 1=VS, 2=GE, 3=GT}. Prefix 0xFE.
-/// hw0 = 1111 1110 | 0 cc[1] cc[0] D | Vn
+/// hw0 = 1111 1110 | 0 D cc[1] cc[0] | Vn
 /// hw1 = Vd | 1010 | N 0 M 0 | Vm
 fn enc_vsel(cc: u16, sd: u16, sn: u16, sm: u16) -> (u16, u16) {
     let vd = (sd >> 1) & 0xF;
@@ -3430,14 +3430,14 @@ fn enc_vsel(cc: u16, sd: u16, sn: u16, sm: u16) -> (u16, u16) {
     let n = sn & 1;
     let vm = (sm >> 1) & 0xF;
     let m = sm & 1;
-    let hw0 = 0xFE00 | ((cc & 0x3) << 5) | (d << 4) | vn;
+    let hw0 = 0xFE00 | (d << 6) | ((cc & 0x3) << 4) | vn;
     let hw1 = (vd << 12) | 0x0A00 | (n << 7) | (m << 5) | vm;
     (hw0, hw1)
 }
 
 /// Encode VMAXNM.F32 / VMINNM.F32 (Armv8-M).
 /// `op` = 0 → VMAXNM, `op` = 1 → VMINNM.
-/// hw0 = 1111 1110 | 1 0 0 D | Vn
+/// hw0 = 1111 1110 | 1 D 0 0 | Vn
 /// hw1 = Vd | 1010 | N op M 0 | Vm
 fn enc_vmaxminnm(op: u16, sd: u16, sn: u16, sm: u16) -> (u16, u16) {
     let vd = (sd >> 1) & 0xF;
@@ -3446,7 +3446,7 @@ fn enc_vmaxminnm(op: u16, sd: u16, sn: u16, sm: u16) -> (u16, u16) {
     let n = sn & 1;
     let vm = (sm >> 1) & 0xF;
     let m = sm & 1;
-    let hw0 = 0xFE00 | (1 << 7) | (d << 4) | vn;
+    let hw0 = 0xFE00 | (1 << 7) | (d << 6) | vn;
     let hw1 = (vd << 12) | 0x0A00 | (n << 7) | ((op & 1) << 6) | (m << 5) | vm;
     (hw0, hw1)
 }
@@ -35010,4 +35010,28 @@ fn fifo_interrupt_line_of_a_hazard3() {
     emu.bus.read32(0xD000_0058, 1);
     emu.step().unwrap();
     assert_eq!(emu.bus.atomics.irq_pending_load(1) & (1 << 25), 0);
+}
+
+// ----- 0xFE family as the assembler encodes it -----------------------------
+// Words taken from arm-none-eabi-objdump of an SDK 2.2.0 firmware.
+
+#[test]
+fn fpu_vminnm_with_odd_destination_register() {
+    // fec4 4a68   vminnm.f32 s9, s8, s17
+    let mut c = CortexM33::for_test(0);
+    c.regs.s[8] = 2.5;
+    c.regs.s[17] = 1.0;
+    c.execute_one_wide(0xFEC4, 0x4A68);
+    assert_eq!(c.regs.s[9], 1.0);
+}
+
+#[test]
+fn fpu_vrintn_rounds_ties_to_even() {
+    // feb9 2a42   vrintn.f32 s4, s4
+    let mut c = CortexM33::for_test(0);
+    for (input, want) in [(2.5f32, 2.0f32), (3.5, 4.0), (-0.75, -1.0), (7.25, 7.0)] {
+        c.regs.s[4] = input;
+        c.execute_one_wide(0xFEB9, 0x2A42);
+        assert_eq!(c.regs.s[4], want);
+    }
 }

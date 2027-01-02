@@ -627,23 +627,41 @@ impl CortexM33 {
 
     // -- Armv8-M data-processing extensions (VSEL / VMAXNM / VMINNM) --------
     //
-    // Shared prefix hw0[15:8]=0xFE. The high bit hw0[7] splits the family:
-    //   hw0[7]=0  → VSEL<cc>   (hw0[6:5]=cc, cc in {EQ,VS,GE,GT})
-    //   hw0[7]=1  → VMAXNM/VMINNM (hw1[6]=op: 0=max, 1=min; hw0[6:5]=00)
+    // Shared prefix hw0[15:8]=0xFE, D at hw0[6]. hw0[7] splits the family:
+    //   hw0[7]=0  → VSEL<cc>   (hw0[5:4]=cc, cc in {EQ,VS,GE,GT})
+    //   hw0[7]=1  → VMAXNM/VMINNM (hw1[6]=op: 0=max, 1=min; hw0[5:4]=00)
+    //             → VRINTA/N/P/M  (hw0[5:2]=1110, hw0[1:0]=mode)
 
     fn fpu_v8m_dp(&mut self, hw0: u16, hw1: u16) -> u32 {
-        // The 0xFE family encodes D at hw0[4].
+        // The 0xFE family encodes D at hw0[6], as the 0xEE one does.
         let vd = ((hw1 >> 12) & 0xF) as usize;
-        let d = ((hw0 >> 4) & 1) as usize;
+        let d = ((hw0 >> 6) & 1) as usize;
         let sd = (vd << 1) | d;
         let vn = (hw0 & 0xF) as usize;
         let n = ((hw1 >> 7) & 1) as usize;
         let sn = (vn << 1) | n;
         let sm = vfp_sm(hw1);
 
+        if hw0 & 0xFFBC == 0xFEB8 && hw1 & 0x0FD0 == 0x0A40 {
+            // VRINTA / VRINTN / VRINTP / VRINTM .F32 Sd, Sm — round to an
+            // integral float with the mode in hw0[1:0], whatever FPSCR.RMode
+            // says. The SDK's sinf/cosf range reduction (float_sci_m33_vfp.S)
+            // uses VRINTN.
+            let rmode = match hw0 & 0x3 {
+                0b00 => RMODE_TIES_AWAY,
+                0b01 => 0b00,
+                0b10 => 0b01,
+                _ => 0b10,
+            };
+            let (val, flags) = fpu_vrint(self.regs.s[sm], rmode, self.regs.fpscr, false);
+            self.regs.fpscr |= flags;
+            self.regs.s[sd] = val;
+            return 1;
+        }
+
         if hw0 & 0x80 == 0 {
-            // VSEL<cc>.F32 — hw0[6:5] = cc: 00=EQ, 01=VS, 10=GE, 11=GT
-            let cc = (hw0 >> 5) & 0x3;
+            // VSEL<cc>.F32 — hw0[5:4] = cc: 00=EQ, 01=VS, 10=GE, 11=GT
+            let cc = (hw0 >> 4) & 0x3;
             let take_sn = self.vsel_condition_holds(cc);
             self.regs.s[sd] = if take_sn {
                 self.regs.s[sn]
@@ -651,7 +669,7 @@ impl CortexM33 {
                 self.regs.s[sm]
             };
             1
-        } else if (hw0 >> 5) & 0x3 == 0 {
+        } else if (hw0 >> 4) & 0x3 == 0 {
             // VMAXNM / VMINNM
             //
             // Per DDI0553 §D1.2.88: these set IOC when either input is a
@@ -1260,6 +1278,9 @@ impl CortexM33 {
 // VRINT helper
 // ============================================================================
 
+/// Rounding mode of VRINTA for `fpu_vrint`, beside the FPSCR.RMode values.
+const RMODE_TIES_AWAY: u32 = 0b100;
+
 /// Round a single-precision value to integer per `rmode`, with full FPSCR
 /// accounting per ARM DDI0553 FPRoundInt.
 ///
@@ -1289,6 +1310,7 @@ fn fpu_vrint(val: f32, rmode: u32, fpscr_in: u32, exact: bool) -> (f32, u32) {
         0b00 => val.round_ties_even(),
         0b01 => val.ceil(),
         0b10 => val.floor(),
+        RMODE_TIES_AWAY => val.round(),
         _ => val.trunc(),
     };
     if exact && rounded != val {

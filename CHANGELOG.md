@@ -103,6 +103,11 @@ public release simply ships those current versions.
 
 ### Fixed
 
+- **`rp2350-emu` Armv8-M FP decode** (`0xFE` prefix): D is read from
+  `hw0[6]` and the VSEL condition from `hw0[5:4]`, as the assembler encodes
+  them. VSEL, VMAXNM and VMINNM with an odd destination register raised a
+  UsageFault. VRINTA, VRINTN, VRINTP and VRINTM are there: the SDK's `sinf`
+  and `cosf` use VRINTN.
 - **`rp2350-emu` UART1, SPI1 and I2C1 are at 0x4007_8000, 0x4008_8000 and
   0x4009_8000**, as in the SDK's addressmap.h. They were 0x4000 lower, so real
   firmware did not find them.
